@@ -67,6 +67,7 @@ class SessionRegressionTests(unittest.TestCase):
 
         reloaded = QgsProject()
         self.assertTrue(reloaded.read(real_path))
+        self.assertEqual(reloaded.title(), "Edited")
         self.assertEqual(sorted(lyr.name() for lyr in reloaded.mapLayers().values()), ["Aldeias", "Estruturas"])
 
     def test_set_layer_style_single_applies_color_and_rejects_invalid_inputs(self):
@@ -99,7 +100,7 @@ class SessionRegressionTests(unittest.TestCase):
         self.assertFalse(bad_color["ok"])
         self.assertIn("Invalid color", bad_color["error"])
 
-        for invalid_opacity in (float("nan"), float("inf"), "abc"):
+        for invalid_opacity in (float("nan"), float("inf"), 10**400, "abc"):
             bad_op = self.toolkit.set_layer_style(
                 layers[0].id(), "single", color="#00ff00", opacity=invalid_opacity
             )

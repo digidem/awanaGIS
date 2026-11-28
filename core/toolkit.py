@@ -5250,7 +5250,7 @@ class QgisToolkit:
                 return {"ok": False, "error": f"Invalid opacity: {opacity!r}"}
             try:
                 numeric_opacity = float(opacity)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return {"ok": False, "error": f"Invalid opacity: {opacity!r}"}
             if not math.isfinite(numeric_opacity):
                 return {"ok": False, "error": f"Invalid opacity: {opacity!r}"}
