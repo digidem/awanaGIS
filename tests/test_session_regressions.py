@@ -1,4 +1,4 @@
-"""Offline regressions from live QGIS sessions: snapshot safety and single-symbol style."""
+"""Offline regressions from live QGIS sessions: project path/signal safety and single-symbol style."""
 
 from importlib import import_module
 from pathlib import Path
@@ -33,7 +33,7 @@ class SessionRegressionTests(unittest.TestCase):
         self.toolkit = QgisToolkit(iface=None, config=self.config)
         self.addCleanup(self.toolkit.cleanup_agent_layers)
 
-    def test_run_pyqgis_snapshot_preserves_project_filename_and_signals(self):
+    def test_run_pyqgis_preserves_project_filename_dirty_state_and_signals(self):
         layer = QgsVectorLayer("Point?crs=EPSG:4326&field=nome:string(40)", "Aldeias", "memory")
         self.assertTrue(layer.isValid())
         self.assertTrue(self.project.addMapLayer(layer))
@@ -42,44 +42,34 @@ class SessionRegressionTests(unittest.TestCase):
         self.assertTrue(self.project.write(real_path))
         self.assertEqual(self.project.fileName(), real_path)
 
+        # Unsaved in-memory edit must survive run_pyqgis and land in real_path on save_project.
+        unsaved = QgsVectorLayer("Point?crs=EPSG:4326&field=nome:string(40)", "Estruturas", "memory")
+        self.assertTrue(unsaved.isValid())
+        self.assertTrue(self.project.addMapLayer(unsaved))
+        self.project.setTitle("Edited")
+        self.project.setDirty(True)
+        self.assertTrue(self.project.isDirty())
+
         write_signals = []
         self.project.writeProject.connect(lambda _doc: write_signals.append(True))
 
-        first = self.toolkit.run_pyqgis("result = len(QgsProject.instance().mapLayers())")
-        self.assertTrue(first["ok"], first)
-        self.assertEqual(first["result"], 1)
+        res = self.toolkit.run_pyqgis("result = len(QgsProject.instance().mapLayers())")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["result"], 2)
         self.assertEqual(self.project.fileName(), real_path)
+        self.assertTrue(self.project.isDirty())
         self.assertEqual(write_signals, [])
-
-        snap_path = self.toolkit._last_project_snapshot
-        self.assertIsNotNone(snap_path)
-        self.assertTrue(Path(snap_path).is_file())
-        self.assertNotEqual(Path(snap_path).resolve(), Path(real_path).resolve())
-
-        # Unchanged on-disk project reuses the existing snapshot without creating duplicates.
-        second = self.toolkit.run_pyqgis("result = len(QgsProject.instance().mapLayers())")
-        self.assertTrue(second["ok"], second)
-        self.assertEqual(self.toolkit._last_project_snapshot, snap_path)
 
         saved = self.toolkit.save_project(confirm=True)
         self.assertTrue(saved["ok"], saved)
         self.assertEqual(saved["path"], real_path)
         self.assertEqual(self.project.fileName(), real_path)
 
-        # Updating the project on disk refreshes the snapshot and unlinks the stale one.
-        third = self.toolkit.run_pyqgis("result = len(QgsProject.instance().mapLayers())")
-        self.assertTrue(third["ok"], third)
-        new_snap_path = self.toolkit._last_project_snapshot
-        self.assertIsNotNone(new_snap_path)
-        self.assertNotEqual(new_snap_path, snap_path)
-        self.assertFalse(Path(snap_path).exists())
-        self.assertTrue(Path(new_snap_path).is_file())
+        reloaded = QgsProject()
+        self.assertTrue(reloaded.read(real_path))
+        self.assertEqual(sorted(lyr.name() for lyr in reloaded.mapLayers().values()), ["Aldeias", "Estruturas"])
 
-        self.toolkit.cleanup_agent_layers()
-        self.assertIsNone(self.toolkit._last_project_snapshot)
-        self.assertFalse(Path(new_snap_path).exists())
-
-    def test_set_layer_style_single_applies_color_and_color_ramp_and_rejects_invalid(self):
+    def test_set_layer_style_single_applies_color_and_rejects_invalid_inputs(self):
         layers = []
         for idx in range(3):
             lyr = QgsVectorLayer("Polygon?crs=EPSG:4326&field=nome:string(40)", f"TI_{idx}", "memory")
@@ -105,9 +95,18 @@ class SessionRegressionTests(unittest.TestCase):
         self.assertAlmostEqual(layers[1].opacity(), 0.6, places=2)
         self.assertAlmostEqual(layers[2].opacity(), 1.0, places=2)
 
-        bad = self.toolkit.set_layer_style(layers[0].id(), "single", color="not-a-color")
-        self.assertFalse(bad["ok"])
-        self.assertIn("Invalid color", bad["error"])
+        bad_color = self.toolkit.set_layer_style(layers[0].id(), "single", color="not-a-color")
+        self.assertFalse(bad_color["ok"])
+        self.assertIn("Invalid color", bad_color["error"])
+
+        for invalid_opacity in (float("nan"), float("inf"), "abc"):
+            bad_op = self.toolkit.set_layer_style(
+                layers[0].id(), "single", color="#00ff00", opacity=invalid_opacity
+            )
+            self.assertFalse(bad_op["ok"])
+            self.assertIn("Invalid opacity", bad_op["error"])
+            self.assertEqual(layers[0].renderer().symbol().color().name(), "#7b3294")
+            self.assertAlmostEqual(layers[0].opacity(), 0.6, places=2)
 
 
 if __name__ == "__main__":

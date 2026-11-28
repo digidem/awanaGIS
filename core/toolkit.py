@@ -19,7 +19,6 @@ import io
 import json
 import os
 import re
-import shutil
 import stat
 import tempfile
 import threading
@@ -958,11 +957,6 @@ class QgisToolkit:
         self._ns_template = None  # cached exec namespace
         # dirty flag — set when a tool may have mutated project state.
         self._canvas_dirty = False
-        # Temp snapshot path of the last on-disk project copy taken before a
-        # destructive run_pyqgis run; None when no snapshot is available.
-        self._last_project_snapshot = None
-        self._last_project_snapshot_identity = None
-        self._last_project_snapshot_source = None
         # Track GeoTIFF temp files from gee_add_layer export_format='geotiff'
         # for automatic cleanup on layer removal / plugin unload.
         self._gee_tiff_sources = {}  # layer_id -> file_path
@@ -1103,13 +1097,6 @@ class QgisToolkit:
                 plugins_changed.disconnect(self._invalidate_alg_cache)
             except (TypeError, RuntimeError):
                 pass
-        snap_path = getattr(self, "_last_project_snapshot", None)
-        snap_identity = getattr(self, "_last_project_snapshot_identity", None)
-        if snap_path:
-            _safe_unlink_temp_file(snap_path, expected_identity=snap_identity)
-        self._last_project_snapshot = None
-        self._last_project_snapshot_identity = None
-        self._last_project_snapshot_source = None
 
     def agent_state_summary(self):
         """Return a compact workspace summary suitable for injection into prompts."""
@@ -2213,50 +2200,6 @@ class QgisToolkit:
             result.setdefault("background", True)
         return result
 
-    def _snapshot_project(self):
-        """Copy the on-disk project file to a temp snapshot without mutating QgsProject.fileName().
-
-        Returns the temp path on success, or None when no on-disk file exists or
-        copying fails. Never invokes ``QgsProject.write()`` (which would redirect
-        ``fileName()`` and fire ``writeProject`` hooks).
-        """
-        tmp_path = None
-        try:
-            project = QgsProject.instance()
-            path = project.fileName()
-            if not path or not os.path.isfile(path):
-                return None
-            src_stat = os.stat(path)
-            src_sig = (src_stat.st_dev, src_stat.st_ino, src_stat.st_mtime_ns, src_stat.st_size)
-            existing = self._last_project_snapshot
-            if (
-                existing
-                and self._last_project_snapshot_source == src_sig
-                and self._last_project_snapshot_identity is not None
-            ):
-                cur_stat = _temp_file_stat(existing)
-                if cur_stat is not None and cur_stat[1] == self._last_project_snapshot_identity:
-                    return existing
-            suffix = ".qgs" if path.lower().endswith(".qgs") else ".qgz"
-            fd, tmp_path = tempfile.mkstemp(suffix=suffix, prefix="awanagis_snapshot_")
-            with open(path, "rb") as src, os.fdopen(fd, "wb") as dst:
-                shutil.copyfileobj(src, dst)
-            snap_stat = _temp_file_stat(tmp_path)
-            identity = snap_stat[1] if snap_stat is not None else None
-            old_path = self._last_project_snapshot
-            old_identity = self._last_project_snapshot_identity
-            if old_path and old_path != tmp_path:
-                _safe_unlink_temp_file(old_path, expected_identity=old_identity)
-            self._last_project_snapshot_identity = identity
-            self._last_project_snapshot_source = src_sig
-            log_event("toolkit.project_snapshot", path=tmp_path)
-            return tmp_path
-        except Exception:
-            if tmp_path is not None:
-                _safe_unlink_temp_file(tmp_path)
-            log_event("toolkit.project_snapshot.error", error=traceback.format_exc())
-            return None
-
     def _run_pyqgis_inner(self, code, event, owner, pump_events=True):
         import qgis.core as qgis_core
         import qgis.gui as qgis_gui
@@ -2440,12 +2383,8 @@ class QgisToolkit:
                               "Settings or define ALLOW_DANGEROUS = True at "
                               "the top of the code to override."),
                     "stdout": "", "stderr": ""}
-        # Project snapshot before a destructive foreground run: write the
-        # current project to a temp .qgz so a destructive run can be undone.
-        # Only meaningful on the main-thread path (background code must not
-        # mutate the project). Skipped when the project has no path yet.
-        if pump_events:
-            self._last_project_snapshot = self._snapshot_project()
+        # Do not invoke QgsProject.write() here: writing to a temp path mutates
+        # QgsProject.fileName() and fires writeProject hooks mid-execution.
         try:
             with redirect_stdout(out), redirect_stderr(err):
                 # Intentional user-code execution (PyQGIS escape hatch).
@@ -5303,6 +5242,19 @@ class QgisToolkit:
             return err
         if not isinstance(layer, QgsVectorLayer):
             return {"ok": False, "error": f"Layer {layer.name()!r} is not a vector layer"}
+        clamped_opacity = None
+        if opacity is not None:
+            import math
+
+            if isinstance(opacity, bool):
+                return {"ok": False, "error": f"Invalid opacity: {opacity!r}"}
+            try:
+                numeric_opacity = float(opacity)
+            except (TypeError, ValueError):
+                return {"ok": False, "error": f"Invalid opacity: {opacity!r}"}
+            if not math.isfinite(numeric_opacity):
+                return {"ok": False, "error": f"Invalid opacity: {opacity!r}"}
+            clamped_opacity = max(0.0, min(100.0, numeric_opacity)) / 100.0
 
         try:
             def _build_ramp():
@@ -5439,12 +5391,8 @@ class QgisToolkit:
             if renderer is None:
                 return {"ok": False, "error": "Failed to build a renderer"}
             layer.setRenderer(renderer)
-            if opacity is not None:
-                try:
-                    clamped_opacity = max(0.0, min(100.0, float(opacity))) / 100.0
-                    layer.setOpacity(clamped_opacity)
-                except Exception as exc:
-                    log_event("toolkit.set_layer_style.opacity_failed", error=str(exc))
+            if clamped_opacity is not None:
+                layer.setOpacity(clamped_opacity)
             layer.triggerRepaint()
             self._canvas_dirty = True
             log_event("toolkit.set_layer_style", layer=layer.name(), style_type=style_type)
