@@ -19,6 +19,7 @@ import io
 import json
 import os
 import re
+import shutil
 import stat
 import tempfile
 import threading
@@ -957,9 +958,11 @@ class QgisToolkit:
         self._ns_template = None  # cached exec namespace
         # dirty flag — set when a tool may have mutated project state.
         self._canvas_dirty = False
-        # Temp .qgz path of the last project snapshot taken before a
+        # Temp snapshot path of the last on-disk project copy taken before a
         # destructive run_pyqgis run; None when no snapshot is available.
         self._last_project_snapshot = None
+        self._last_project_snapshot_identity = None
+        self._last_project_snapshot_source = None
         # Track GeoTIFF temp files from gee_add_layer export_format='geotiff'
         # for automatic cleanup on layer removal / plugin unload.
         self._gee_tiff_sources = {}  # layer_id -> file_path
@@ -1100,6 +1103,13 @@ class QgisToolkit:
                 plugins_changed.disconnect(self._invalidate_alg_cache)
             except (TypeError, RuntimeError):
                 pass
+        snap_path = getattr(self, "_last_project_snapshot", None)
+        snap_identity = getattr(self, "_last_project_snapshot_identity", None)
+        if snap_path:
+            _safe_unlink_temp_file(snap_path, expected_identity=snap_identity)
+        self._last_project_snapshot = None
+        self._last_project_snapshot_identity = None
+        self._last_project_snapshot_source = None
 
     def agent_state_summary(self):
         """Return a compact workspace summary suitable for injection into prompts."""
@@ -2204,29 +2214,46 @@ class QgisToolkit:
         return result
 
     def _snapshot_project(self):
-        """Write the current project to a temp .qgz for recovery.
+        """Copy the on-disk project file to a temp snapshot without mutating QgsProject.fileName().
 
-        Returns the temp path on success, or None when no snapshot could be
-        taken (unsaved project, write failure). A snapshot failure never blocks
-        execution — callers wrap this in a try/except.
+        Returns the temp path on success, or None when no on-disk file exists or
+        copying fails. Never invokes ``QgsProject.write()`` (which would redirect
+        ``fileName()`` and fire ``writeProject`` hooks).
         """
+        tmp_path = None
         try:
             project = QgsProject.instance()
             path = project.fileName()
-            if not path:
-                # Unsaved project — nothing to snapshot.
+            if not path or not os.path.isfile(path):
                 return None
-            fd, tmp_path = tempfile.mkstemp(suffix=".qgz", prefix="awanagis_snapshot_")
-            os.close(fd)
-            if project.write(tmp_path):
-                log_event("toolkit.project_snapshot", path=tmp_path)
-                return tmp_path
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-            return None
-        except Exception:  # nosec B110 — never block execution
+            src_stat = os.stat(path)
+            src_sig = (src_stat.st_dev, src_stat.st_ino, src_stat.st_mtime_ns, src_stat.st_size)
+            existing = self._last_project_snapshot
+            if (
+                existing
+                and self._last_project_snapshot_source == src_sig
+                and self._last_project_snapshot_identity is not None
+            ):
+                cur_stat = _temp_file_stat(existing)
+                if cur_stat is not None and cur_stat[1] == self._last_project_snapshot_identity:
+                    return existing
+            suffix = ".qgs" if path.lower().endswith(".qgs") else ".qgz"
+            fd, tmp_path = tempfile.mkstemp(suffix=suffix, prefix="awanagis_snapshot_")
+            with open(path, "rb") as src, os.fdopen(fd, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+            snap_stat = _temp_file_stat(tmp_path)
+            identity = snap_stat[1] if snap_stat is not None else None
+            old_path = self._last_project_snapshot
+            old_identity = self._last_project_snapshot_identity
+            if old_path and old_path != tmp_path:
+                _safe_unlink_temp_file(old_path, expected_identity=old_identity)
+            self._last_project_snapshot_identity = identity
+            self._last_project_snapshot_source = src_sig
+            log_event("toolkit.project_snapshot", path=tmp_path)
+            return tmp_path
+        except Exception:
+            if tmp_path is not None:
+                _safe_unlink_temp_file(tmp_path)
             log_event("toolkit.project_snapshot.error", error=traceback.format_exc())
             return None
 
@@ -5252,6 +5279,7 @@ class QgisToolkit:
         classes=None,
         opacity=None,
         rules=None,
+        color=None,
     ):
         """Apply symbology to a vector layer. Runs on the main thread."""
         try:
@@ -5314,8 +5342,26 @@ class QgisToolkit:
             geom_type = layer.geometryType()
             renderer = None
 
+            single_color = None
             if style_type == "single":
                 sym = _default_symbol(geom_type)
+                chosen = None
+                if color is not None and str(color).strip():
+                    chosen = str(color).strip()
+                elif isinstance(color_ramp, (list, tuple)) and color_ramp:
+                    first = color_ramp[0]
+                    if first is not None and str(first).strip():
+                        chosen = str(first).strip()
+                elif isinstance(color_ramp, str) and color_ramp.strip():
+                    chosen = color_ramp.strip()
+                if chosen is not None:
+                    from qgis.PyQt.QtGui import QColor
+
+                    qcolor = QColor(chosen)
+                    if not qcolor.isValid():
+                        return {"ok": False, "error": f"Invalid color: {chosen!r}"}
+                    sym.setColor(qcolor)
+                single_color = sym.color().name()
                 renderer = QgsSingleSymbolRenderer(sym)
 
             elif style_type == "categorized":
@@ -5395,13 +5441,17 @@ class QgisToolkit:
             layer.setRenderer(renderer)
             if opacity is not None:
                 try:
-                    layer.setOpacity(float(opacity) / 100.0)
-                except Exception:  # nosec B110
-                    pass
+                    clamped_opacity = max(0.0, min(100.0, float(opacity))) / 100.0
+                    layer.setOpacity(clamped_opacity)
+                except Exception as exc:
+                    log_event("toolkit.set_layer_style.opacity_failed", error=str(exc))
             layer.triggerRepaint()
             self._canvas_dirty = True
             log_event("toolkit.set_layer_style", layer=layer.name(), style_type=style_type)
-            return {"ok": True, "layer_id": layer.id(), "style_type": style_type}
+            out = {"ok": True, "layer_id": layer.id(), "style_type": style_type}
+            if single_color is not None:
+                out["color"] = single_color
+            return out
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": str(exc)}
 

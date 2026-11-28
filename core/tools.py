@@ -773,10 +773,17 @@ TOOL_SPECS = [
                     "type": "string",
                     "description": "Classification field for categorized/graduated/heatmap.",
                 },
+                "color": {
+                    "type": "string",
+                    "description": "Hex color string for single-symbol rendering (e.g. '#e377c2').",
+                },
                 "color_ramp": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Hex color strings defining the ramp, in order.",
+                    "description": (
+                        "Hex color strings defining the ramp, in order "
+                        "(first entry is also used for 'single' style if 'color' is omitted)."
+                    ),
                 },
                 "color_ramp_name": {
                     "type": "string",
